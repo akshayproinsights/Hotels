@@ -72,7 +72,9 @@ async def add_security_headers(request: Request, call_next):
     # Mitigate clickjacking attacks
     response.headers["X-Frame-Options"] = "DENY"
     # Content Security Policy (strict API defaults)
-    response.headers["Content-Security-Policy"] = "default-src 'none'; frame-ancestors 'none'"
+    # The Swagger/ReDoc pages need CDN scripts and styles, so they are exempt.
+    if request.url.path not in ("/docs", "/redoc"):
+        response.headers["Content-Security-Policy"] = "default-src 'none'; frame-ancestors 'none'"
     # Disable unused browser features
     response.headers["Permission-Policy"] = "camera=(), microphone=(), geolocation=()"
     return response

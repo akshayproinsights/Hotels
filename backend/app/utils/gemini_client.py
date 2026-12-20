@@ -1,55 +1,65 @@
 """
-Centralized Gemini client helper with Vertex AI primary and API Key fallback.
+Centralized Gemini client helper with a paid API key and a free-key fallback.
 
 Priority order for every generate_content call:
-  1. Vertex AI (project=settings.vertex_project, location=settings.vertex_location) via ADC / impersonated SA
-  2. Google AI Studio (settings.gemini_api_key) — paid key
-  3. Google AI Studio (settings.gemini_api_key_free) — free-tier emergency key
+  1. Google AI Studio (settings.gemini_api_key) — paid key
+  2. Google AI Studio (settings.gemini_api_key_free) — free-tier emergency key
 
-All tiers are tried transparently.
+Both keys are tried for the requested model, then again for
+settings.gemini_fallback_model. Each attempt and the whole call have a time limit.
 """
+import contextvars
+import json
 import logging
 import threading
+import time
 from typing import Optional, Any
 
+import requests
 from google import genai
-from google.genai import types
+from google.genai import errors, types
+from google.genai._api_client import HttpResponse, RequestJsonEncoder
 from app.config import settings
 
 logger = logging.getLogger(__name__)
 
 # ── Singletons ────────────────────────────────────────────────────────────────
-_vertex_client:  Optional[genai.Client] = None
 _paid_client:    Optional[genai.Client] = None
 _free_client:    Optional[genai.Client] = None
 
-_lock = threading.Lock()
+# RLock, not Lock: _get_free_client calls _get_paid_client while holding it.
+_lock = threading.RLock()
+
+# Do not start another attempt with less time than this left.
+_MIN_ATTEMPT_SECONDS = 3.0
+
+# Time limit for the attempt running in the current thread.
+_attempt_timeout: contextvars.ContextVar[Optional[float]] = contextvars.ContextVar(
+    "gemini_attempt_timeout", default=None
+)
 
 
-def _get_vertex_client() -> Optional[genai.Client]:
-    """Return a cached Vertex AI client. None if configuration or ADC is unavailable."""
-    global _vertex_client
-    if _vertex_client is None:
-        with _lock:
-            if _vertex_client is None:
-                project = settings.vertex_project
-                location = settings.vertex_location
-                if not project:
-                    logger.debug("[GeminiClient] Vertex AI not configured (VERTEX_PROJECT not set). Skipping Tier 1.")
-                    return None
-                try:
-                    c = genai.Client(
-                        vertexai=True,
-                        project=project,
-                        location=location,
-                    )
-                    _vertex_client = c
-                    logger.info("[GeminiClient] Vertex AI client initialized (project=%s, location=%s)",
-                                project, location)
-                except Exception as e:
-                    logger.warning("[GeminiClient] Vertex AI client init failed (credentials missing?): %s", e)
-                    _vertex_client = None
-    return _vertex_client
+def _add_timeout(client: genai.Client) -> genai.Client:
+    """
+    google-genai 0.3.0 has no timeout option and waits forever, so replace its
+    HTTP call. Uses SDK internals: re-check this if the pinned version changes.
+    """
+    def request_with_timeout(http_request, stream=False):
+        if stream:
+            raise NotImplementedError("Streaming is not supported")
+        with requests.Session() as session:
+            response = session.request(
+                http_request.method.upper(),
+                http_request.url,
+                headers=http_request.headers,
+                data=json.dumps(http_request.data, cls=RequestJsonEncoder),
+                timeout=_attempt_timeout.get() or settings.gemini_timeout_seconds,
+            )
+        errors.APIError.raise_for_response(response)
+        return HttpResponse(response.headers, [response.text])
+
+    client._api_client._request = request_with_timeout
+    return client
 
 
 def _get_paid_client() -> Optional[genai.Client]:
@@ -61,7 +71,7 @@ def _get_paid_client() -> Optional[genai.Client]:
                 try:
                     key = settings.gemini_api_key
                     if key:
-                        _paid_client = genai.Client(api_key=key)
+                        _paid_client = _add_timeout(genai.Client(api_key=key))
                         logger.info("[GeminiClient] Paid API-key client initialized")
                     else:
                         logger.warning("[GeminiClient] GEMINI_API_KEY not set")
@@ -80,7 +90,7 @@ def _get_free_client() -> Optional[genai.Client]:
                     key = settings.gemini_api_key_free
                     # Only create a separate client if the free key is different from paid
                     if key and key != settings.gemini_api_key:
-                        _free_client = genai.Client(api_key=key)
+                        _free_client = _add_timeout(genai.Client(api_key=key))
                         logger.info("[GeminiClient] Free API-key client initialized")
                     else:
                         # Reuse paid client
@@ -90,34 +100,6 @@ def _get_free_client() -> Optional[genai.Client]:
     return _free_client
 
 
-def _is_auth_or_config_error(exc: Exception) -> bool:
-    """Return True for auth/config errors that warrant trying the next tier."""
-    msg = str(exc).lower()
-    return (
-        "credentials" in msg
-        or "unauthenticated" in msg
-        or "permission" in msg
-        or "not found" in msg
-        or "invalid argument" in msg
-        or "impersonat" in msg
-        or "403" in msg
-        or "401" in msg
-        or "404" in msg
-    )
-
-
-def _is_quota_error(exc: Exception) -> bool:
-    """Return True for quota/rate-limit errors."""
-    msg = str(exc).lower()
-    return (
-        "resource_exhausted" in msg
-        or "429" in msg
-        or "quota" in msg
-        or "rate" in msg
-        or "prepayment credits are depleted" in msg
-    )
-
-
 def generate_content_robust(
     model: str,
     contents: Any,
@@ -125,88 +107,65 @@ def generate_content_robust(
     use_free_key: bool = True,
 ) -> Any:
     """
-    Call generate_content with automatic Vertex AI -> API Key fallback.
+    Call generate_content with automatic fallback across keys and models.
 
-    Tier 1: Vertex AI (project=settings.vertex_project, location=settings.vertex_location)
-    Tier 2: Google AI Studio paid key (settings.gemini_api_key)
-    Tier 3: Google AI Studio free key (settings.gemini_api_key_free) - only if use_free_key=True
+    Keys, in order:
+      GEMINI_API_KEY, GEMINI_API_KEY_FREE (only if use_free_key=True)
+    Models, in order:
+      `model`, then settings.gemini_fallback_model
 
-    Raises the last exception if all tiers fail.
+    A timeout or server error moves straight to the next model, because the model
+    is probably slow or overloaded. Any other error (quota, bad key) moves to the
+    next key. Raises the last exception if nothing works in time.
     """
+    candidates = [("API key 1", _get_paid_client())]
+    if use_free_key:
+        candidates.append(("API key 2", _get_free_client()))
+
+    clients = []
+    for label, client in candidates:
+        # _get_free_client() returns the first client again when there is no second key.
+        if client is not None and all(client is not other for _, other in clients):
+            clients.append((label, client))
+
+    models = [model]
+    if settings.gemini_fallback_model and settings.gemini_fallback_model != model:
+        models.append(settings.gemini_fallback_model)
+
+    deadline = time.monotonic() + settings.gemini_total_timeout_seconds
     last_exc: Optional[Exception] = None
 
-    # ── Tier 1: Vertex AI ─────────────────────────────────────────────────────
-    vertex = _get_vertex_client()
-    if vertex is not None:
-        try:
-            resp = vertex.models.generate_content(
-                model=model,
-                contents=contents,
-                config=config,
-            )
-            logger.info("[GeminiClient] Tier-1 Vertex AI OK | model=%s", model)
-            print(f"[GeminiClient] Tier-1 Vertex AI OK | model={model}", flush=True)
-            return resp
-        except Exception as e:
-            last_exc = e
-            if _is_auth_or_config_error(e) or _is_quota_error(e):
-                logger.warning(
-                    "[GeminiClient] Vertex AI failed for model=%s (%s), falling back to API key",
-                    model, type(e).__name__
-                )
-            else:
-                logger.error(
-                    "[GeminiClient] Vertex AI unexpected error for model=%s: %s - falling back",
-                    model, e
-                )
+    for model_name in models:
+        for label, client in clients:
+            remaining = deadline - time.monotonic()
+            if remaining < _MIN_ATTEMPT_SECONDS:
+                raise last_exc or TimeoutError("Gemini time limit reached")
 
-    # ── Tier 2: Paid API Key ──────────────────────────────────────────────────
-    paid = _get_paid_client()
-    if paid is not None:
-        try:
-            resp = paid.models.generate_content(
-                model=model,
-                contents=contents,
-                config=config,
-            )
-            logger.info("[GeminiClient] Tier-2 paid API key OK | model=%s", model)
-            print(f"[GeminiClient] Tier-2 paid API key OK | model={model}", flush=True)
-            return resp
-        except Exception as e:
-            last_exc = e
-            if _is_quota_error(e):
-                logger.warning(
-                    "[GeminiClient] Paid API key quota exhausted for model=%s, trying free key",
-                    model
-                )
-            else:
-                logger.error("[GeminiClient] Paid API key error for model=%s: %s", model, e)
-
-    # ── Tier 3: Free API Key (emergency) ──────────────────────────────────────
-    if use_free_key:
-        free = _get_free_client()
-        if free is not None:
+            token = _attempt_timeout.set(min(settings.gemini_timeout_seconds, remaining))
             try:
-                resp = free.models.generate_content(
-                    model=model,
+                resp = client.models.generate_content(
+                    model=model_name,
                     contents=contents,
                     config=config,
                 )
-                logger.info("[GeminiClient] Tier-3 free API key OK | model=%s", model)
-                print(f"[GeminiClient] Tier-3 free API key OK | model={model}", flush=True)
+                print(f"[GeminiClient] {label} OK | model={model_name}", flush=True)
                 return resp
             except Exception as e:
                 last_exc = e
-                logger.error("[GeminiClient] Free API key also failed for model=%s: %s", model, e)
+                logger.warning("[GeminiClient] %s failed for model=%s: %s", label, model_name, e)
+                slow = isinstance(e, (requests.Timeout, errors.ServerError))
+                if slow and model_name != models[-1]:
+                    break
+            finally:
+                _attempt_timeout.reset(token)
 
-    raise last_exc or RuntimeError(f"All Gemini tiers failed for model={model}")
+    raise last_exc or RuntimeError(f"No Gemini API key is configured for model={model}")
 
 
 def reset_clients() -> None:
     """Force re-initialization of all clients (useful after credential rotation)."""
-    global _vertex_client, _paid_client, _free_client
+    global _paid_client, _free_client
     with _lock:
-        _vertex_client = None
         _paid_client   = None
         _free_client   = None
     logger.info("[GeminiClient] All client singletons reset")

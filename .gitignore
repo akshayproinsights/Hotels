@@ -4,6 +4,7 @@ __pycache__/
 *$py.class
 venv/
 .venv/
+venv311/
 env/
 .env
 .env.*
@@ -20,5 +21,4 @@ Thumbs.db
 
 # Scratch directory
 scratch/
-
 

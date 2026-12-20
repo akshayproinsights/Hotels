@@ -1,4 +1,5 @@
 from fastapi import APIRouter, Depends, HTTPException, UploadFile, File
+from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel
 import uuid
 import os
@@ -184,7 +185,8 @@ async def extract_name(
         file_bytes = await f.read()
         files_data.append((file_bytes, f.content_type))
         
-    extracted_details = call_gemini_extract_details(files_data)
+    # Run in a worker thread so a slow scan does not freeze every other request.
+    extracted_details = await run_in_threadpool(call_gemini_extract_details, files_data)
     return extracted_details
 
 
